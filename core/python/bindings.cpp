@@ -42,6 +42,7 @@
 #include "voronav/jfa.hpp"
 #include "voronav/labeling.hpp"
 #include "voronav/oracle.hpp"
+#include "voronav/planners.hpp"
 #include "voronav/roadmap.hpp"
 #include "voronav/thread_pool.hpp"
 #include "voronav/version.hpp"
@@ -269,6 +270,59 @@ std::optional<voronav::GridView<const double>> optional_double_view(const py::ob
   return strict_double_view(obj, who);
 }
 
+using CellArg = std::pair<int, int>;
+
+voronav::Cell cell_of(const CellArg& c) { return {c.first, c.second}; }
+
+std::optional<voronav::GridView<const uint8_t>> optional_mask_view(const py::object& obj,
+                                                                   const char* who) {
+  if (obj.is_none()) {
+    return std::nullopt;
+  }
+  return strict_sites_view(obj, who);
+}
+
+// A path as an [N, 2] (y, x) array of T (int64 for searches, float64 for the
+// planners, as in the Python), or None when it is empty (no path).
+template <typename T>
+py::object path_to_numpy(const std::vector<voronav::Cell>& path) {
+  if (path.empty()) {
+    return py::none();
+  }
+  py::array_t<T> out({static_cast<py::ssize_t>(path.size()), py::ssize_t{2}});
+  auto view = out.template mutable_unchecked<2>();
+  for (std::size_t i = 0; i < path.size(); ++i) {
+    const auto row = static_cast<py::ssize_t>(i);
+    view(row, 0) = static_cast<T>(path[i].y);
+    view(row, 1) = static_cast<T>(path[i].x);
+  }
+  return out;
+}
+
+// The fields of a planners.PlanResult the C++ computes; the Python wrapper adds
+// the planner name and the info fields it was called with.
+py::dict plan_to_python(voronav::PlanResult&& res) {
+  py::dict out;
+  out["path"] = path_to_numpy<double>(res.path);
+  out["plan_s"] = res.plan_s;
+  out["expansions"] = res.expansions;
+  out["fail"] = res.fail.empty() ? py::object(py::none()) : py::object(py::str(res.fail));
+  out["entry_px"] = res.entry_px;
+  out["exit_px"] = res.exit_px;
+  out["weighted_cost"] = res.weighted_cost;
+  return out;
+}
+
+voronav::Join parse_join(const std::string& name) {
+  if (name == "nearest") {
+    return voronav::Join::Nearest;
+  }
+  if (name == "best") {
+    return voronav::Join::Best;
+  }
+  throw std::invalid_argument("join must be one of ('nearest', 'best'), got '" + name + "'");
+}
+
 py::tuple labels_to_python(voronav::Labels&& out) {
   return py::make_tuple(to_numpy(std::move(out.labels)), out.count);
 }
@@ -299,7 +353,8 @@ py::array compute_mask(Fn&& fn) {
 
 PYBIND11_MODULE(_core, m) {
   m.doc() =
-      "voronav C++ core: JFA (serial or on a thread pool), the brute-force oracle, the roadmap.";
+      "voronav C++ core: JFA (serial or on a thread pool), the brute-force oracle, the roadmap, "
+      "the grid planners.";
   pthread_atfork(nullptr, nullptr, &forget_pools_after_fork);
 
   m.def(
@@ -610,4 +665,124 @@ PYBIND11_MODULE(_core, m) {
       "clearance, safe, skeleton, bridges, robot_radius, build_s, n_pruned, "
       "n_bridges and bridge_px. threads, schedule and chunk apply to the JFA "
       "passes and do not change the result. occ: C-contiguous bool or uint8 [H, W].");
+
+  // Grid search and planners (checkpoint C6). Same results as
+  // voronav.planning.grid_search / planners, path for path
+  // (tests/test_cpp_planner_parity.py). Masks may be bool or uint8.
+  m.def(
+      "search",
+      [](const py::object& passable, const std::optional<CellArg>& start,
+         const std::optional<CellArg>& goal, const py::object& goal_mask,
+         const py::object& corner_ok, const py::object& start_mask, const py::object& cost_mult) {
+        const auto p = strict_sites_view(passable, "search");
+        voronav::SearchQuery query;
+        if (start) {
+          query.start = cell_of(*start);
+        }
+        if (goal) {
+          query.goal = cell_of(*goal);
+        }
+        query.goal_mask = optional_mask_view(goal_mask, "search");
+        query.corner_ok = optional_mask_view(corner_ok, "search");
+        query.start_mask = optional_mask_view(start_mask, "search");
+        query.cost_mult = optional_double_view(cost_mult, "search");
+        voronav::SearchResult res;
+        {
+          const py::gil_scoped_release release;
+          res = voronav::search(p, query);
+        }
+        return py::make_tuple(path_to_numpy<int64_t>(res.path), res.cost, res.expansions);
+      },
+      py::arg("passable"), py::arg("start") = py::none(), py::arg("goal") = py::none(),
+      py::arg("goal_mask") = py::none(), py::arg("corner_ok") = py::none(),
+      py::arg("start_mask") = py::none(), py::arg("cost_mult") = py::none(),
+      "grid_search.search: (path int64 [N, 2] or None, cost, expansions).");
+
+  m.def(
+      "roadmap_search",
+      [](const py::object& safe, const py::object& skeleton, const CellArg& start,
+         const CellArg& goal, const py::object& leg_mult, const py::object& road_mult) {
+        const auto sa = strict_sites_view(safe, "roadmap_search");
+        const auto sk = strict_sites_view(skeleton, "roadmap_search");
+        const auto leg = strict_double_view(leg_mult, "roadmap_search");
+        const auto road = strict_double_view(road_mult, "roadmap_search");
+        voronav::LayeredResult res;
+        {
+          const py::gil_scoped_release release;
+          res = voronav::roadmap_search(sa, sk, cell_of(start), cell_of(goal), leg, road);
+        }
+        py::object layer = py::none();
+        if (res.found()) {
+          layer = vector_to_numpy(std::move(res.layer));
+        }
+        return py::make_tuple(path_to_numpy<int64_t>(res.path), layer, res.cost, res.expansions);
+      },
+      py::arg("safe"), py::arg("skeleton"), py::arg("start"), py::arg("goal"), py::arg("leg_mult"),
+      py::arg("road_mult"),
+      "grid_search.roadmap_search: (path int64 [N, 2] or None, layer int8 [N] or None, cost, "
+      "expansions).");
+
+  m.def(
+      "voronoi_plan",
+      [](const py::object& safe, const py::object& skeleton, const py::object& clearance,
+         const CellArg& start, const CellArg& goal, const std::string& join, double join_lam,
+         double roadmap_lam) {
+        const voronav::RoadmapView rm{strict_sites_view(safe, "voronoi_plan"),
+                                      strict_sites_view(skeleton, "voronoi_plan"),
+                                      strict_double_view(clearance, "voronoi_plan")};
+        const voronav::VoronoiParams params{parse_join(join), join_lam, roadmap_lam};
+        voronav::PlanResult res;
+        {
+          const py::gil_scoped_release release;
+          res = voronav::voronoi_plan(rm, cell_of(start), cell_of(goal), params);
+        }
+        return plan_to_python(std::move(res));
+      },
+      py::arg("safe"), py::arg("skeleton"), py::arg("clearance"), py::arg("start"), py::arg("goal"),
+      py::arg("join") = "nearest", py::arg("join_lam") = 0.0, py::arg("roadmap_lam") = 0.0,
+      "planners.voronoi_plan on a roadmap's safe, skeleton and clearance: a dict of path "
+      "(float64 [N, 2] or None), plan_s, expansions, fail, entry_px and exit_px.");
+
+  m.def(
+      "astar_plan",
+      [](const py::object& safe, const CellArg& start, const CellArg& goal) {
+        const auto sa = strict_sites_view(safe, "astar_plan");
+        voronav::PlanResult res;
+        {
+          const py::gil_scoped_release release;
+          res = voronav::astar_plan(sa, cell_of(start), cell_of(goal));
+        }
+        return plan_to_python(std::move(res));
+      },
+      py::arg("safe"), py::arg("start"), py::arg("goal"),
+      "planners.astar_plan: a dict as voronoi_plan's.");
+
+  m.def(
+      "weighted_astar_plan",
+      [](const py::object& safe, const py::object& clearance, const CellArg& start,
+         const CellArg& goal, double lam) {
+        const auto sa = strict_sites_view(safe, "weighted_astar_plan");
+        const auto clr = strict_double_view(clearance, "weighted_astar_plan");
+        voronav::PlanResult res;
+        {
+          const py::gil_scoped_release release;
+          res = voronav::weighted_astar_plan(sa, clr, cell_of(start), cell_of(goal), lam);
+        }
+        return plan_to_python(std::move(res));
+      },
+      py::arg("safe"), py::arg("clearance"), py::arg("start"), py::arg("goal"), py::arg("lam"),
+      "planners.weighted_astar_plan: a dict as voronoi_plan's, with weighted_cost.");
+
+  m.def(
+      "clearance_cost",
+      [](const py::object& clearance, double lam) {
+        const auto clr = strict_double_view(clearance, "clearance_cost");
+        voronav::Grid<double> out;
+        {
+          const py::gil_scoped_release release;
+          out = voronav::clearance_cost(clr, lam);
+        }
+        return to_numpy(std::move(out));
+      },
+      py::arg("clearance"), py::arg("lam"), "planners.clearance_cost.");
 }

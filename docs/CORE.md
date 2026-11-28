@@ -2,11 +2,173 @@
 
 Measured numbers for the optional C++ core (`core/`, see
 [core/README.md](../core/README.md) for the build). The newest checkpoint
-comes first: the C5 roadmap port, then the C4 optimization log; the C2 and C3
+comes first: the C6 planner port, the C5 roadmap port, then the C4 optimization log; the C2 and C3
 sections are kept as they were measured. Every row here was
 checked bit-identical to the NumPy reference before it was timed: the test
 suite runs the `cpp` backend against NumPy with `np.array_equal` (see
 "Parity" below), so speedups carry no accuracy caveat.
+
+## Planner port and Q2 on C++ (checkpoint C6, 2026-11-24)
+
+The grid search and the grid planners are now in C++
+(`core/include/voronav/{grid_search,planners}.hpp`): `search` with every
+option of the Python (single goal or `goal_mask`, `start` or `start_mask`,
+`corner_ok`, `cost_mult`, the octile heuristic), `roadmap_search` (the layered
+A* behind `join="best"`), `voronoi_plan` (both join modes, `join_lam`,
+`roadmap_lam`), `astar_plan` and `weighted_astar_plan`. In Python each planner
+takes `engine="cpp"`; `scripts/bench_plan.py` takes `q2.engine: cpp` /
+`roadmap.builder: cpp` in the config or `--engine cpp --builder cpp` on the
+command line. Python stays the default, and every Q1–Q4 result is unchanged.
+**Not ported:** RRT* (pure Python, a path-quality baseline), smoothing and the
+path metrics; they run on the C++ paths unchanged.
+
+### Method
+
+A line-by-line port of the Numba kernels (`_search`, `_layered`, `_leg_cell`),
+reusing C5's `BinaryHeap`, which reproduces `_push` / `_pop` and so the pop
+order of equal keys. The moves, the octile heuristic and every cost
+expression are computed in the same order, and `grid_search.cpp` and
+`planners.cpp` build with `-ffp-contract=off`, so costs agree to the bit and
+ties break the same way. Three changes make it faster without changing any
+result (the parity below was rerun after them):
+
+- **No O(H·W) fill per search.** The Python fills `g` with +inf and
+  `parent` with -1 (16 bytes per pixel, three times per `nearest` query).
+  The C++ allocates them unfilled and keeps one state byte per node (unseen,
+  open, closed); an unseen node's cost reads as +inf.
+- **Multipliers on demand.** `clearance_cost` builds a full 1 + λ/clearance grid
+  per query in the Python. The C++ evaluates the same expression for a pixel
+  when the search reads it, so the doubles are the same and no grid is built
+  (`CostMult` = a grid, `ClearanceCost`, or `UnitCost` for `np.ones`). It was
+  slightly faster than building the grid even for weighted A*, which reads
+  each pixel up to 8 times (1024², λ = 1: 6.0 against 7.4 ms).
+- **Heap sifts move a hole** instead of swapping: the same comparisons, so the
+  same array, with half the stores.
+
+Inputs are validated at the boundary with `std::invalid_argument` (a
+`ValueError` in Python) wherever the Python raises. One deliberate
+difference: a start or goal outside the grid raises `ValueError` in C++,
+where NumPy would wrap a negative index or raise `IndexError`.
+
+### Parity
+
+Compared with `==` and `array_equal`, no tolerance: success, the path pixel
+for pixel, its length, expansions and `info` (fail reason, entry and exit
+pixels, `weighted_cost`).
+
+- **Every non-RRT query of the full `configs/bench_q2.yaml`**
+  (`scripts/check_plan_parity.py`, raw rows in `docs/runs/c6_parity.jsonl`):
+  94 maps, 4,100 queries, **57,400 planner runs (4 Voronoi variants, A*, 9
+  weighted-A* λ), 57,400 identical paths, expansions and info: no mismatch.**
+  Each side ran end to end (Python: `roadmap.py` + Numba planners; C++:
+  `builder="cpp"` + `engine="cpp"`), and all 94 roadmaps were identical too.
+  All 57,400 runs succeed on both sides: the benchmark samples start and goal
+  in one safe region. So the design doc's fallback (equal costs only) was
+  not needed.
+- **CI**: `tests/test_cpp_planner_parity.py` (111 tests) runs every query of
+  `configs/bench_q2_quick.yaml` (864 runs) the same way, plus random grids
+  with tie-heavy unit costs and weighted ones for `search` (every option
+  combination) and `roadmap_search` (endpoints on and off the skeleton,
+  start = goal), the planners on random maps where some queries cross regions
+  and fail, each of the three Voronoi failure reasons, and the errors.
+- **GoogleTest** (`test_planners.cpp`, 20 tests, no Python): move and cost
+  rules, every `search` option, a tie-heavy open grid whose exact path and
+  expansions are pinned from Python, invariants on 300 seeded random grids
+  (valid moves, cost recomputed from the path equals the reported cost to
+  the bit, A* = Dijkstra within 1e-9), layer order in `roadmap_search`, and
+  every planner on `two_rooms(60, 100)` pinned from Python (path hash,
+  expansions, entry/exit pixels, weighted cost as a hex double). 134 GoogleTest
+  cases in all, passing in the normal, ASan+UBSan and TSan builds. `pytest`
+  (everything): 875 passed, 1 skipped.
+
+### Q2 re-run on C++ against the recorded study
+
+`scripts/bench_plan.py --config configs/bench_q2.yaml --builder cpp --engine cpp
+--planners voronoi astar weighted_astar` (RRT* left out, smoothing kept), raw rows in
+`docs/runs/c6_q2_cpp.jsonl.gz` (gzipped: 8.7 MB, 80 MB unpacked). Compared row by
+row with the recorded Python study, `docs/runs/q2_results.jsonl.gz` (October,
+Numba): **all 57,400 non-RRT rows present and identical in all 40 non-timing
+fields**: success, `length_px`, expansions, every clearance and turn metric,
+`collision_free`, and the same fields after both smoothing modes.
+`scripts/summarize_core_c6.py --rerun ...` does the comparison. Where that run's
+time went:
+
+| Part of a Q2 run | Runs in | Seconds |
+| --- | --- | --- |
+| roadmap builds (94 maps) | C++ | 3.1 |
+| grid-planner queries (57,400) | C++ | 228.5 |
+| path metrics and smoothing of those rows | Python | 367.6 |
+| RRT* (820 queries; from the recorded run, not re-run) | Python | 139.0 |
+
+For the record, the recorded Python run spent 5.6 s on builds and 300.9 s
+on the same queries (another session and month, so only a rough
+comparison; the interleaved run below is the measurement). **After C6, most
+of a Q2 run is Python: path metrics and smoothing (~368 s) and RRT* (~139 s)
+outweigh the C++ part (~232 s).** Porting the metrics would be the next lever,
+not faster search.
+
+### Timings
+
+`scripts/bench_core_plan.py`, raw rows in `docs/runs/c6_plan_timing.jsonl`
+(every query's `plan_s` per planner and engine), tables from
+`scripts/summarize_core_c6.py`. All 94 maps and 4,100 queries of
+`bench_q2.yaml`; on each map both builders run, then every query runs every
+non-RRT planner on both engines, **interleaved** (Python first on even
+queries, C++ first on odd), so heat and background load hit both alike. 2 s
+cool-downs between maps, 764 s in all. `plan_s` is timed in Python around the
+call in both cases, so the C++ number includes the binding. Python and C++
+agreed on every timed query. M4 MacBook Air (fanless, 4P + 6E), **on AC
+power** (99–100%, checked by the script), macOS 26.2, Python 3.14.6, NumPy
+2.5.4, Numba 0.68.0, Apple Clang 17.0.0, extension built `Release` (`-O3`).
+
+Per query (median over every query of every map; spread is the interquartile
+range, then min–max):
+
+| Planner | Runs | Python (Numba) | Python IQR (min–max) | C++ | C++ IQR (min–max) | Speedup (medians) | Speedup (sums) |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| voronoi `nearest` | 4,100 | 0.682 ms | 0.261–1.42 (0.050–33.8) | 0.327 ms | 0.149–0.700 (0.011–20.9) | **2.09×** | 1.88× |
+| voronoi `nearest-road16` | 4,100 | 1.026 ms | 0.404–2.26 (0.081–25.4) | 0.403 ms | 0.199–0.879 (0.019–14.2) | **2.55×** | 2.44× |
+| voronoi `best16` | 4,100 | 3.774 ms | 1.33–6.21 (0.109–59.6) | 1.989 ms | 0.834–4.11 (0.048–34.3) | **1.90×** | 1.66× |
+| voronoi `best64` | 4,100 | 4.010 ms | 1.41–6.72 (0.108–80.1) | 2.133 ms | 0.873–4.62 (0.043–55.1) | **1.88×** | 1.60× |
+| astar | 4,100 | 1.086 ms | 0.351–2.71 (0.032–40.0) | 0.766 ms | 0.254–1.99 (0.005–37.3) | **1.42×** | 1.32× |
+| weighted_astar, 9 λ pooled | 36,900 | 3.551 ms | 1.24–7.87 (0.076–125.9) | 2.667 ms | 0.909–6.19 (0.032–141.9) | **1.33×** | 1.25× |
+| weighted_astar λ = 0.5 | 4,100 | 2.135 ms | | 1.313 ms | | 1.63× | 1.40× |
+| weighted_astar λ = 8 | 4,100 | 3.794 ms | | 2.858 ms | | 1.33× | 1.27× |
+| weighted_astar λ = 128 | 4,100 | 5.737 ms | | 4.678 ms | | 1.23× | 1.18× |
+
+Build plus every query, summed (the C5 builder, all cores, against the
+Numba builder):
+
+| Maps | Python build | C++ build | Python queries | C++ queries | Python total | C++ total | Speedup |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| synthetic (24) | 2.36 s | 1.10 s | 130.2 s | 98.2 s | 132.6 s | 99.3 s | **1.34×** |
+| MovingAI (50) | 2.99 s | 1.01 s | 143.6 s | 107.6 s | 146.6 s | 108.7 s | **1.35×** |
+| HouseExpo (20) | 0.70 s | 0.24 s | 34.1 s | 28.0 s | 34.8 s | 28.2 s | **1.23×** |
+| **all 94** | 6.04 s | 2.35 s | 308.0 s | 233.8 s | **314.0 s** | **236.2 s** | **1.33×** |
+
+**Reading it.** The end-to-end gain is **1.33×**, smaller than C4's 3.4×
+JFA and C5's 1.5–4× build. Three reasons:
+
+- **Numba already compiles this loop.** A heap-driven A* is a
+  pointer-chasing loop that Numba turns into machine code much like Clang
+  does. What C++ removes is overhead around it: the O(H·W) fills, the cost
+  grid, NumPy calls. The Voronoi planners, whose searches are short and run
+  three per query (`nearest`), gain the most (1.9–2.6×). The long searches
+  gain the least: one weighted-A* query (λ = 16) on a 1024² map expanded
+  291k nodes, about 71 ns each in C++ and 93 ns in Numba (a spot check, not
+  in the JSONL).
+- **Exact parity rules out the usual fixes.** A bucket or radix queue, a
+  4-ary heap, or dropping duplicate heap entries would each pop equal keys in
+  a different order and change paths. C6 keeps exact paths, and with them
+  this speed.
+- **Weighted A* is 36,900 of the 57,400 runs** and 79% (Python) to 83% (C++)
+  of the query time, so the totals sit close to its 1.25×. Builds are 2% of the total: the
+  C5 builder's 2.6× there barely moves it.
+
+Some C++ maxima are above the Python ones (141.9 against 125.9 ms for
+weighted A*). These are single queries; their cause (likely scheduling or
+an efficiency core) was not investigated. The medians and sums carry the
+comparison.
 
 ## Roadmap port (checkpoint C5, 2026-11-09)
 

@@ -1,11 +1,14 @@
 """voronav's optional C++ core. Install with `pip install -e ./core` from the
-repository root; the main package selects it with `backend="cpp"` (JFA) and
-`build_roadmap(..., builder="cpp")` (the roadmap)."""
+repository root; the main package selects it with `backend="cpp"` (JFA),
+`build_roadmap(..., builder="cpp")` (the roadmap) and `engine="cpp"` on
+`voronoi_plan`, `astar_plan` and `weighted_astar_plan` (the planners)."""
 
 from ._core import (
+    astar_plan,
     boundary_sites,
     brute_force,
     build_roadmap,
+    clearance_cost,
     connect_pieces,
     data_address,
     distance_sq,
@@ -18,17 +21,23 @@ from ._core import (
     obstacle_ids,
     reachable_components,
     resolve_kernel,
+    roadmap_search,
     roundtrip,
     run_steps,
+    search,
     source_field,
     step_schedule,
     version,
+    voronoi_plan,
+    weighted_astar_plan,
 )
 
 __all__ = [
+    "astar_plan",
     "boundary_sites",
     "brute_force",
     "build_roadmap",
+    "clearance_cost",
     "connect_pieces",
     "data_address",
     "distance_sq",
@@ -41,10 +50,14 @@ __all__ = [
     "obstacle_ids",
     "reachable_components",
     "resolve_kernel",
+    "roadmap_search",
     "roundtrip",
     "run_steps",
+    "search",
     "source_field",
     "step_schedule",
     "version",
+    "voronoi_plan",
+    "weighted_astar_plan",
 ]
 __version__ = version()
