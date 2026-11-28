@@ -131,7 +131,7 @@ choice made in Q2 by whether the residual error changes paths.
 Caveats: one seed, one machine, and laptop timings are sensitive to thermal
 throttling and background load.
 
-## C++ core (voronav-core, checkpoint C4)
+## C++ core (voronav-core, checkpoints C4–C6)
 
 `core/` is a C++20 port of the JFA engine (pybind11, GoogleTest, Google
 Benchmark; CI on macOS and Linux with ASan/UBSan and TSan), selected with
@@ -157,6 +157,20 @@ dynamic row scheduler that suits the 4P + 6E cores. It does not beat the GPU on 
 fused Metal kernel is 1.33–1.36× faster at 2048² and 4096² (they tie at
 1024²). The optimization log (six hypotheses tested one at a time, the ones that
 did not pay off included, with flame graphs) is in [docs/CORE.md](docs/CORE.md).
+
+**Roadmap and planners (C5, C6).** The rest of the Q2 pipeline is ported
+too: `build_roadmap(..., builder="cpp")` builds every `Roadmap` field
+identically, and `engine="cpp"` on `voronoi_plan`, `astar_plan` and
+`weighted_astar_plan` returns **the same path, pixel for pixel, with the same
+expansions, on all 57,400 non-RRT planner runs of the Q2 benchmark** (94 maps,
+4,100 queries). The full benchmark runs on C++ with
+`scripts/bench_plan.py --builder cpp --engine cpp`; RRT*, smoothing and the
+path metrics stay in Python. End to end (all builds plus all queries,
+interleaved in one session, on AC power) the C++ pipeline is **1.33×**
+faster: 236 s against 314 s. Per query, the Voronoi planners gain 1.9–2.6×,
+A* 1.4× and weighted A* 1.3×. The gain is modest because Numba already
+compiles the same search loop, and keeping paths identical rules out a
+faster priority queue (details in [docs/CORE.md](docs/CORE.md)).
 
 ## Q2 results: Voronoi roadmap vs A*, weighted A* and RRT*
 
@@ -621,6 +635,10 @@ narrow-passage supplement about 7, mostly single-core:
 .venv/bin/python scripts/plot_q2.py runs/bench_q2/results.jsonl --out docs/q2
 .venv/bin/python scripts/summarize_q2.py runs/bench_q2/results.jsonl > docs/q2/q2_summary.md
 ```
+
+With the C++ core installed, `--builder cpp --engine cpp` runs the roadmap
+builds and grid planners in C++ with identical rows (RRT* stays in Python);
+`scripts/check_plan_parity.py --config configs/bench_q2.yaml` checks that.
 
 The Q3 study takes about 11 minutes:
 

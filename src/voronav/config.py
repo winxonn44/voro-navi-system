@@ -16,6 +16,9 @@ BACKENDS = ("numpy", "numba", "torch", "cpp")  # cpp: the optional C++ core
 VARIANTS = ("jfa", "jfa+1", "jfa+2", "1+jfa")
 NUMBA_SCHEDULES = ("dynamic", "static")
 MAP_KINDS = ("points", "obstacles", "corridor", "movingai", "image")
+# who runs the roadmap build and the grid planners: Python/Numba, or the
+# optional C++ core with identical results (checkpoints C5, C6)
+ENGINES = ("python", "cpp")
 
 
 @dataclass
@@ -127,8 +130,11 @@ class RoadmapConfig:
     raster_slack_px: float = 2.0
     min_piece_px: int = 8
     bridge_lam: float = 0.0  # 0 = shortest bridges; > 0 = clearance-weighted
+    builder: str = "python"  # "cpp": the C++ core's build_roadmap (same roadmap)
 
     def __post_init__(self) -> None:
+        if self.builder not in ENGINES:
+            raise ValueError(f"roadmap.builder must be one of {ENGINES}")
         if self.backend not in BACKENDS:
             raise ValueError(f"roadmap.backend must be one of {BACKENDS}")
         if self.variant not in VARIANTS:
@@ -185,12 +191,17 @@ class Q2BenchConfig:
     )
     # post-processes applied to every planner's path; raw metrics are kept
     smoothing: list[str] = field(default_factory=list)
+    # "cpp": voronoi, astar and weighted_astar run in the C++ core (same
+    # paths); RRT* is Python either way
+    engine: str = "python"
 
     def __post_init__(self) -> None:
         self.maps = [m if isinstance(m, MapSourceConfig) else _build(MapSourceConfig, m)
                      for m in self.maps]
         if not self.maps:
             raise ValueError("q2.maps must list at least one map source")
+        if self.engine not in ENGINES:
+            raise ValueError(f"q2.engine must be one of {ENGINES}")
         for p in self.planners:
             if p not in Q2_PLANNERS:
                 raise ValueError(f"q2.planners: unknown planner {p!r} (one of {Q2_PLANNERS})")

@@ -14,6 +14,18 @@ weighted A* cost map are built from. Queries are start/goal pairs in the same
 Voronoi runs once per q2.voronoi_variants entry (row field "variant").
 RRT* runs on every `rrt_every`-th query only; its rows share query ids with
 the other planners, so comparisons can be restricted to the same queries.
+
+The C++ core (checkpoints C5, C6) runs the roadmap build with
+`roadmap.builder: cpp` and the grid planners with `q2.engine: cpp`, or from
+the command line, which overrides the config:
+
+    python scripts/bench_plan.py --config configs/bench_q2.yaml --builder cpp --engine cpp \
+        --planners voronoi astar weighted_astar --smoothing
+
+Rows are the same as with Python (paths are identical); RRT* stays in Python.
+Query rows also carry `metrics_s`, the Python time spent grading that row
+(path metrics and smoothing), so the C++ and Python parts of a run can be
+told apart.
 """
 
 from __future__ import annotations
@@ -31,7 +43,7 @@ import numpy as np
 from scipy.ndimage import label
 
 from bench_jfa import machine_info
-from voronav.config import Q2Config, load_q2_config, to_dict
+from voronav.config import ENGINES, Q2_PLANNERS, SMOOTH_MODES, Q2Config, load_q2_config, to_dict
 from voronav.map_sources import expand_all, two_rooms
 from voronav.planning.grid_search import REACHABILITY
 from voronav.planning import (
@@ -76,16 +88,19 @@ def sample_queries(safe: np.ndarray, n: int, min_dist: float, rng: np.random.Gen
 def run_planners(cfg: Q2Config, rm, query_id: int, start, goal):
     """(lam, variant, PlanResult) for every configured planner on one query."""
     q2 = cfg.q2
+    engine = q2.engine
     for planner in q2.planners:
         if planner == "voronoi":
             for v in q2.voronoi_variants:
                 yield None, v.name, voronoi_plan(rm, start, goal, join=v.join,
-                                                 join_lam=v.join_lam, roadmap_lam=v.roadmap_lam)
+                                                 join_lam=v.join_lam, roadmap_lam=v.roadmap_lam,
+                                                 engine=engine)
         elif planner == "astar":
-            yield None, None, astar_plan(rm.safe, start, goal)
+            yield None, None, astar_plan(rm.safe, start, goal, engine=engine)
         elif planner == "weighted_astar":
             for lam in q2.lambdas:
-                yield lam, None, weighted_astar_plan(rm.safe, rm.clearance, start, goal, lam)
+                yield lam, None, weighted_astar_plan(rm.safe, rm.clearance, start, goal, lam,
+                                                     engine=engine)
         elif planner == "rrt_star" and query_id % q2.rrt_every == 0:
             yield None, None, rrt_star_plan(rm.safe, start, goal, iters=q2.rrt_iters,
                                             seed=q2.seed + query_id)
@@ -111,7 +126,8 @@ def build(cfg: Q2Config, occ: np.ndarray):
     r = cfg.roadmap
     return build_roadmap(occ, robot_radius=cfg.q2.robot_radius, min_angle_deg=r.min_angle_deg,
                          raster_slack_px=r.raster_slack_px, min_piece_px=r.min_piece_px,
-                         bridge_lam=r.bridge_lam, backend=r.backend, variant=r.variant)
+                         bridge_lam=r.bridge_lam, backend=r.backend, variant=r.variant,
+                         builder=r.builder)
 
 
 def warmup(cfg: Q2Config) -> None:
@@ -129,9 +145,19 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--config", required=True)
     ap.add_argument("--out", help="override q2.out_dir")
+    ap.add_argument("--engine", choices=ENGINES, help="override q2.engine (grid planners)")
+    ap.add_argument("--builder", choices=ENGINES, help="override roadmap.builder")
+    ap.add_argument("--planners", nargs="+", choices=Q2_PLANNERS, help="override q2.planners")
+    ap.add_argument("--smoothing", nargs="*", choices=SMOOTH_MODES,
+                    help="override q2.smoothing (no modes: none)")
     args = ap.parse_args()
 
     cfg = load_q2_config(args.config)
+    q2_over = {k: v for k, v in (("engine", args.engine), ("planners", args.planners),
+                                 ("smoothing", args.smoothing)) if v is not None}
+    cfg = replace(cfg, q2=replace(cfg.q2, **q2_over))  # replace() re-validates
+    if args.builder is not None:
+        cfg = replace(cfg, roadmap=replace(cfg.roadmap, builder=args.builder))
     q2 = cfg.q2
     out_dir = Path(args.out or q2.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -167,15 +193,18 @@ def main() -> None:
                 "n_pruned": rm.n_pruned,
                 "n_queries": len(queries),
                 "roadmap": to_dict(cfg.roadmap),
+                "engine": q2.engine,
                 "machine": machine,
             }) + "\n")
 
             summary: dict[str, list] = {}
             for qi, (start, goal) in enumerate(queries):
                 for lam, variant, res in run_planners(cfg, rm, qi, start, goal):
+                    t_metrics = time.perf_counter()
                     metrics = (path_metrics(res.path, clr, rm.safe) if res.success
                                else dict.fromkeys(METRIC_KEYS))
                     metrics.update(smoothed_metrics(cfg, rm, res, clr))
+                    metrics_s = time.perf_counter() - t_metrics
                     row = {
                         "row": "query", **base,
                         "query": qi,
@@ -189,6 +218,8 @@ def main() -> None:
                         "plan_s": res.plan_s,
                         "expansions": res.expansions,
                         "fail": res.info.get("fail"),
+                        "engine": q2.engine if res.planner != "rrt_star" else "python",
+                        "metrics_s": metrics_s,
                         **metrics,
                     }
                     f.write(json.dumps(row) + "\n")

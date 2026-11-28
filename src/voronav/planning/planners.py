@@ -16,6 +16,11 @@
 
 All planners take the same `safe` mask (free space eroded by the robot
 radius), so a path from any of them is collision-free for the same robot.
+
+`engine="cpp"` runs voronoi, astar and weighted_astar in the optional C++
+core (`core/`, checkpoint C6) instead of Numba: the same PlanResult, path
+for path, apart from plan_s (tests/test_cpp_planner_parity.py). RRT* is
+Python only.
 """
 
 from __future__ import annotations
@@ -43,6 +48,29 @@ class PlanResult:
         return self.path is not None
 
 
+ENGINES = ("python", "cpp")
+
+
+def _check_engine(engine: str):
+    """The C++ core for engine="cpp", None for "python"."""
+    if engine not in ENGINES:
+        raise ValueError(f"engine must be one of {ENGINES}, got {engine!r}")
+    if engine == "python":
+        return None
+    from ..voronoi import import_core
+
+    return import_core()
+
+
+def _cell(p) -> tuple[int, int]:
+    return int(p[0]), int(p[1])
+
+
+def _mask(a: np.ndarray) -> np.ndarray:
+    """A bool view the C++ core takes without a copy (a copy only if needed)."""
+    return np.ascontiguousarray(a, dtype=np.bool_)
+
+
 def _check_endpoints(safe: np.ndarray, start, goal) -> None:
     for name, p in (("start", start), ("goal", goal)):
         y, x = p
@@ -65,6 +93,7 @@ def voronoi_plan(
     join: str = "nearest",
     join_lam: float = 0.0,
     roadmap_lam: float = 0.0,
+    engine: str = "python",
 ) -> PlanResult:
     """Get onto the roadmap, travel along it, get off at the goal.
 
@@ -83,13 +112,27 @@ def voronoi_plan(
     exists). With join="best" the legs should be weighted (join_lam > 0):
     an unweighted leg costs no more per pixel than the roadmap, so the
     search may run the leg alongside the roadmap instead of joining it.
+
+    engine="cpp" runs the whole query in the C++ core (see the module doc).
     """
     if join not in JOIN_MODES:
         raise ValueError(f"join must be one of {JOIN_MODES}")
+    core = _check_engine(engine)
     _check_endpoints(rm.safe, start, goal)
+    info = {"join": join, "join_lam": join_lam, "roadmap_lam": roadmap_lam}
+    if core is not None:
+        safe, skeleton = _mask(rm.safe), _mask(rm.skeleton)
+        clearance = np.ascontiguousarray(rm.clearance, dtype=np.float64)
+        t0 = time.perf_counter()
+        r = core.voronoi_plan(safe, skeleton, clearance, _cell(start), _cell(goal),
+                              join, float(join_lam), float(roadmap_lam))
+        plan_s = time.perf_counter() - t0
+        if r["path"] is None:
+            return PlanResult("voronoi", None, plan_s, r["expansions"], {**info, "fail": r["fail"]})
+        return PlanResult("voronoi", r["path"], plan_s, r["expansions"],
+                          {**info, "entry_px": r["entry_px"], "exit_px": r["exit_px"]})
     t0 = time.perf_counter()
     expansions = 0
-    info = {"join": join, "join_lam": join_lam, "roadmap_lam": roadmap_lam}
 
     def fail(reason: str) -> PlanResult:
         return PlanResult("voronoi", None, time.perf_counter() - t0, expansions,
@@ -140,8 +183,15 @@ def voronoi_plan(
 # ---------------------------------------------------------------------------
 
 
-def astar_plan(safe: np.ndarray, start: tuple[int, int], goal: tuple[int, int]) -> PlanResult:
+def astar_plan(safe: np.ndarray, start: tuple[int, int], goal: tuple[int, int],
+               engine: str = "python") -> PlanResult:
+    core = _check_engine(engine)
     _check_endpoints(safe, start, goal)
+    if core is not None:
+        safe = _mask(safe)
+        t0 = time.perf_counter()
+        r = core.astar_plan(safe, _cell(start), _cell(goal))
+        return PlanResult("astar", r["path"], time.perf_counter() - t0, r["expansions"])
     t0 = time.perf_counter()
     res = search(safe, start, goal=goal)
     path = None if res.path is None else res.path.astype(np.float64)
@@ -163,12 +213,22 @@ def weighted_astar_plan(
     start: tuple[int, int],
     goal: tuple[int, int],
     lam: float,
+    engine: str = "python",
 ) -> PlanResult:
     """Clearance-weighted grid A*: step cost = step length * (1 + lam /
     clearance of the destination pixel). lam = 0 is plain A*. The cost map is
     built inside the timed query (one O(H*W) NumPy pass), like A*'s own
-    per-query arrays."""
+    per-query arrays. With engine="cpp" the multiplier is computed per pixel
+    as the search reads it instead (the same doubles, no grid)."""
+    core = _check_engine(engine)
     _check_endpoints(safe, start, goal)
+    if core is not None:
+        safe = _mask(safe)
+        clearance = np.ascontiguousarray(clearance, dtype=np.float64)
+        t0 = time.perf_counter()
+        r = core.weighted_astar_plan(safe, clearance, _cell(start), _cell(goal), float(lam))
+        return PlanResult("weighted_astar", r["path"], time.perf_counter() - t0, r["expansions"],
+                          {"lam": lam, "weighted_cost": r["weighted_cost"]})
     t0 = time.perf_counter()
     res = search(safe, start, goal=goal, cost_mult=clearance_cost(clearance, lam))
     path = None if res.path is None else res.path.astype(np.float64)

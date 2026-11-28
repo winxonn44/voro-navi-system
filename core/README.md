@@ -6,11 +6,17 @@ grid planners, ported from the Python package and callable from it with
 repository, so `pip install -e .` for the main package stays pure Python and
 never needs a compiler.
 
-**Status: checkpoint C5 (roadmap).** `build_roadmap` is ported too
-(`roadmap.hpp`, `labeling.hpp`, `grid_search.hpp`): every `Roadmap` field equals
-the Python builder's exactly on the 94 Q2 benchmark maps, and Python selects it
-with `build_roadmap(occ, ..., builder="cpp")`. The search and planners are C6.
-Details and timings: [docs/CORE.md](../docs/CORE.md).
+**Status: checkpoint C6 (planners), the last core checkpoint.** The grid
+search (`search`, `roadmap_search` in `grid_search.hpp`) and the planners
+(`voronoi_plan` with both join modes, `astar_plan`, `weighted_astar_plan` in
+`planners.hpp`) are ported: on every non-RRT query of the Q2 benchmark they
+return the same path as the Python, pixel for pixel, with the same expansions,
+and Python selects them with `engine="cpp"` on each planner (`q2.engine: cpp`
+or `--engine cpp` in `scripts/bench_plan.py`). RRT*, smoothing and path metrics
+stay in Python. C5 ported `build_roadmap` (`roadmap.hpp`, `labeling.hpp`):
+every `Roadmap` field equals the Python builder's exactly on the 94 Q2 maps,
+selected with `build_roadmap(occ, ..., builder="cpp")`. Details and timings:
+[docs/CORE.md](../docs/CORE.md).
 
 The C++ API has the `Grid` /
 `GridView` types, JFA (`init_nearest`, `step_schedule`, `run_steps`,
@@ -33,7 +39,7 @@ and strong scaling are in [docs/CORE.md](../docs/CORE.md).
 core/
 ├── CMakeLists.txt          # library, tests, benchmarks, Python module
 ├── pyproject.toml          # scikit-build-core; distribution "voronav-core"
-├── include/voronav/        # public headers: grid.hpp, jfa.hpp, oracle.hpp, thread_pool.hpp, roadmap.hpp, labeling.hpp, grid_search.hpp, version.hpp
+├── include/voronav/        # public headers: grid.hpp, jfa.hpp, oracle.hpp, thread_pool.hpp, roadmap.hpp, labeling.hpp, grid_search.hpp, planners.hpp, version.hpp
 ├── src/                    # .cpp files matching the headers
 ├── tests/                  # GoogleTest (ctest)
 ├── bench/                  # Google Benchmark
@@ -182,8 +188,9 @@ This is a scikit-build-core editable install: the Python files are used from
 `core/python/voronav_core/`, and the compiled `_core` extension is built once
 into `core/build-py/` and installed into the venv. **After changing any C++,
 run the same `pip install -e ./core` again**; the build directory is kept, so
-the rebuild is incremental. `tests/test_core.py` and
-`tests/test_cpp_parity.py` skip when `voronav-core` is not installed, and the
+the rebuild is incremental. `tests/test_core.py`, `tests/test_cpp_parity.py`,
+`tests/test_cpp_roadmap_parity.py` and `tests/test_cpp_planner_parity.py` skip
+when `voronav-core` is not installed, and the
 backend-parametrized tests (`tests/conftest.py`) include `cpp-cpu` only when
 it is.
 
@@ -242,6 +249,35 @@ result. `core/include/voronav/roadmap.hpp` lists the parity rules (labels number
 in scan order, SciPy's spanning-tree tie order, the exact heap,
 `-ffp-contract=off`); `tests/test_cpp_roadmap_parity.py` checks them against the
 Python on the Q2 maps and random inputs.
+
+## Planners
+
+```python
+from voronav.planning import astar_plan, voronoi_plan, weighted_astar_plan
+
+res = voronoi_plan(rm, start, goal, join="best", join_lam=16, roadmap_lam=16, engine="cpp")
+res = astar_plan(rm.safe, start, goal, engine="cpp")
+res = weighted_astar_plan(rm.safe, rm.clearance, start, goal, 16.0, engine="cpp")
+```
+
+Each returns the same `PlanResult` as `engine="python"` (path, expansions and
+`info`), with `plan_s` timed around the C++ call. The planners work on any
+`Roadmap`, from either builder. `voronav_core.search` and
+`voronav_core.roadmap_search` take the arguments of
+`grid_search.search` / `roadmap_search` and return tuples. In C++:
+`search(passable, SearchQuery)`, `roadmap_search(...)`, and
+`voronoi_plan(RoadmapView, start, goal, VoronoiParams)`, `astar_plan`,
+`weighted_astar_plan` (`planners.hpp`). Exact parity rests on the heap ported
+from Numba (the pop order of equal keys), the same move and cost expressions,
+and `-ffp-contract=off` for `grid_search.cpp` and `planners.cpp`;
+`tests/test_cpp_planner_parity.py` and `scripts/check_plan_parity.py` check it.
+Two differences on invalid input: a start or goal outside the grid raises
+`ValueError` where NumPy would wrap a negative index or raise `IndexError`.
+Run the Q2 benchmark on C++ with:
+
+```bash
+.venv/bin/python scripts/bench_plan.py --config configs/bench_q2.yaml --builder cpp --engine cpp
+```
 
 ## Formatting and static analysis
 
