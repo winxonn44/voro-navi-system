@@ -1,5 +1,5 @@
 """Summarize a bench_plan.py results.jsonl into the Markdown tables used in
-the README's Q2 section.
+docs/Q2_RESULTS.md.
 
     python scripts/summarize_q2.py runs/bench_q2/results.jsonl > docs/q2/q2_summary.md
 
